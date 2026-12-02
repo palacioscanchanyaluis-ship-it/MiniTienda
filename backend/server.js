@@ -1,0 +1,26 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import mysql from 'mysql2/promise';
+import multer from 'multer';
+import {v2 as cloudinary} from 'cloudinary';
+const app=express();
+app.use(cors()); app.use(express.json({limit:'32kb'}));
+const db=mysql.createPool({host:process.env.DB_HOST,port:Number(process.env.DB_PORT||3306),user:process.env.DB_USER,password:process.env.DB_PASSWORD,database:process.env.DB_NAME,connectionLimit:5,connectTimeout:10000,decimalNumbers:true});
+const admin=(req,res,next)=>{if(!process.env.ADMIN_KEY || req.get('x-admin-key')!==process.env.ADMIN_KEY)return res.status(401).json({error:'Clave administrativa incorrecta'});next();};
+const fields='p.id,p.nombre,p.precio,p.stock,p.imagen_url,p.categoria_id,c.nombre AS categoria';
+const base=`SELECT ${fields} FROM productos p JOIN categorias c ON c.id=p.categoria_id`;
+const get=async id=>(await db.execute(base+' WHERE p.id=?',[id]))[0][0];
+app.get('/api/health',async(req,res)=>{await db.query('SELECT 1');res.json({status:'ok',database:'connected'});});
+app.get('/api/categorias',async(req,res)=>res.json((await db.query('SELECT * FROM categorias ORDER BY id'))[0]));
+app.get('/api/productos',async(req,res)=>res.json((await db.query(base+' ORDER BY p.id'))[0]));
+app.get('/api/productos/:id',async(req,res)=>{const p=await get(req.params.id);res.status(p?200:404).json(p||{error:'Producto no encontrado'});});
+function validate(b){if(!b||typeof b.nombre!=='string'||!b.nombre.trim()||b.nombre.length>120||typeof b.precio!=='number'||!Number.isFinite(b.precio)||b.precio<0||b.precio>99999999.99||!Number.isInteger(b.stock)||b.stock<0||b.stock>2147483647||!Number.isInteger(b.categoria_id)||b.categoria_id<1||b.categoria_id>2147483647|| (b.imagen_url!=null&&(typeof b.imagen_url!=='string'||!/^https:\/\//.test(b.imagen_url)||b.imagen_url.length>500)))return null;return [b.nombre.trim(),b.precio,b.stock,b.categoria_id,b.imagen_url||null];}
+app.post('/api/productos',admin,async(req,res)=>{const v=validate(req.body);if(!v)return res.status(400).json({error:'Datos inválidos'});const [r]=await db.execute('INSERT INTO productos(nombre,precio,stock,categoria_id,imagen_url) VALUES (?,?,?,?,?)',v);res.status(201).json(await get(r.insertId));});
+app.put('/api/productos/:id',admin,async(req,res)=>{const v=validate(req.body);if(!v)return res.status(400).json({error:'Datos inválidos'});if(!await get(req.params.id))return res.status(404).json({error:'Producto no encontrado'});await db.execute('UPDATE productos SET nombre=?,precio=?,stock=?,categoria_id=?,imagen_url=? WHERE id=?',[...v,req.params.id]);res.json(await get(req.params.id));});
+app.delete('/api/productos/:id',admin,async(req,res)=>{const [r]=await db.execute('DELETE FROM productos WHERE id=?',[req.params.id]);res.status(r.affectedRows?200:404).json(r.affectedRows?{deleted:true}:{error:'Producto no encontrado'});});
+const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:5*1024*1024},fileFilter:(req,file,cb)=>cb(null,['image/jpeg','image/png','image/webp'].includes(file.mimetype))});
+app.post('/api/imagenes',admin,upload.single('imagen'),async(req,res)=>{if(!req.file)return res.status(400).json({error:'Selecciona JPG, PNG o WebP'});if(!process.env.CLOUDINARY_CLOUD_NAME||!process.env.CLOUDINARY_API_KEY||!process.env.CLOUDINARY_API_SECRET)return res.status(503).json({error:'Cloudinary sin configurar'});cloudinary.config({cloud_name:process.env.CLOUDINARY_CLOUD_NAME,api_key:process.env.CLOUDINARY_API_KEY,api_secret:process.env.CLOUDINARY_API_SECRET,secure:true});const result=await new Promise((resolve,reject)=>cloudinary.uploader.upload_stream({folder:'minitienda-demo',resource_type:'image'},(err,r)=>err?reject(err):resolve(r)).end(req.file.buffer));res.status(201).json({imagen_url:result.secure_url,public_id:result.public_id});});
+app.use((req,res)=>res.status(404).json({error:'Ruta no encontrada'}));
+app.use((err,req,res,next)=>{console.error(err.code||err.name);const status=err.code==='ER_NO_REFERENCED_ROW_2'||err instanceof multer.MulterError||err.status===400?400:500;res.status(status).json({error:status===400?'Revisa los datos o tamaño de archivo':'Error del servidor; revisa configuración y logs'});});
+app.listen(Number(process.env.PORT||3000),'0.0.0.0',()=>console.log('API MiniTienda iniciada'));
